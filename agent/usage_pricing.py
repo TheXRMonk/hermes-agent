@@ -182,6 +182,13 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
         "gpt-5.6-sol": ("5.00", "30.00", "0.50", "6.25"), "gpt-5.6-terra": ("2.50", "15.00", "0.25", "3.125"),
         "gpt-5.6-luna": ("1.00", "6.00", "0.10", "1.25"),
     }),
+    # Azure Foundry has provider-specific Global Standard rates; don't price
+    # these requests using the direct OpenAI rate card.
+    ("azure-foundry", "https://azure.microsoft.com/en-us/blog/gpt-5-6-now-available-in-microsoft-foundry/", "azure-foundry-gpt-5.6-2026-09", {
+        "gpt-5.6-sol": ("4.00", "20.00", "0.50", "6.25"),
+        "gpt-5.6-terra": ("2.00", "12.00", "0.20", "2.50"),
+        "gpt-5.6-luna": ("0.20", "1.20", "0.02", "0.25"),
+    }),
     # Claude 4.5/4.6/4.7/4.8 Opus share $5/$25 (new tokenizer, up to 35% more tokens).
     ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-05", {
         ("claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-7-20250507", "claude-opus-4-6",
@@ -305,6 +312,16 @@ _OFFICIAL_DOCS_PRICING[("openai", "gpt-6-astra")] = _snap(
     cache_read_cost_per_million_above=Decimal("2.00"),
     cache_write_cost_per_million_above=Decimal("25.00"),
 )
+_OFFICIAL_DOCS_PRICING[("azure-foundry", "gpt-6-astra")] = _snap(
+    "10.00", "50.00", "1.00", "12.50",
+    url="https://azure.microsoft.com/en-us/blog/gpt-6-astra-frontier-intelligence-for-work-now-generally-available-in-microsoft-foundry/",
+    version="azure-foundry-gpt-6-astra-2026-09",
+    tier_threshold_tokens=272_000,
+    input_cost_per_million_above=Decimal("20.00"),
+    output_cost_per_million_above=Decimal("75.00"),
+    cache_read_cost_per_million_above=Decimal("2.00"),
+    cache_write_cost_per_million_above=Decimal("25.00"),
+)
 
 # GPT-6 Sol / Luna (the 5.6 Sol/Luna successors): same 272K whole-request tier as Astra
 # (2x input + cache, 1.5x output). Cache write = 1.25x input, cache read = 0.10x input.
@@ -326,6 +343,26 @@ for _slug, _inp, _out, _read, _write, _inp_above, _out_above, _read_above, _writ
         cache_write_cost_per_million_above=Decimal(_write_above),
     )
 del _slug, _inp, _out, _read, _write, _inp_above, _out_above, _read_above, _write_above
+
+# Azure Global Standard snapshots (30-minute cache retention). These rates do
+# not cover Data Zone, Flex, or provisioned SKUs.
+for _model, _rates, _above, _url in (
+    ("gpt-6.2-astra", ("8", "40", "0.40", "10"), ("16", "60", "0.80", "20"),
+     "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-2-astra-and-gpt-6-2-sol-now-generally-available-in-microsoft-foundry/4574122"),
+    ("gpt-6.2-sol", ("2", "10", "0.10", "2.50"), ("4", "15", "0.20", "5"),
+     "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-2-astra-and-gpt-6-2-sol-now-generally-available-in-microsoft-foundry/4574122"),
+    ("gpt-6-luna", ("0.10", "0.50", "0.01", "0.125"), ("0.20", "0.75", "0.02", "0.25"),
+     "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Foundry%20Models%27%20and%20armRegionName%20eq%20%27eastus2%27%20and%20priceType%20eq%20%27Consumption%27%20and%20contains(meterName,%276-luna%27)"),
+):
+    _OFFICIAL_DOCS_PRICING[("azure-foundry", _model)] = _snap(
+        *_rates, url=_url, version="azure-global-standard-2026-11-19-30m-cache",
+        tier_threshold_tokens=272_000,
+        input_cost_per_million_above=Decimal(_above[0]),
+        output_cost_per_million_above=Decimal(_above[1]),
+        cache_read_cost_per_million_above=Decimal(_above[2]),
+        cache_write_cost_per_million_above=Decimal(_above[3]),
+    )
+del _model, _rates, _above, _url
 
 # https://developers.openai.com/api/docs/models/gpt-6.2-astra (and gpt-6.2-sol).
 for _slug, (_inp, _out, _read, _write) in {
@@ -439,7 +476,8 @@ def _first_nonzero(obj: Any, *paths: tuple[str, ...]) -> int:
 # Picker slugs → snapshot provider key ("openai-api" is the slug for direct
 # api.openai.com). Google and Fireworks are matched by name OR host below.
 _SNAPSHOT_PROVIDER_ALIASES = {
-    "anthropic": "anthropic", "openai": "openai", "openai-api": "openai", "minimax": "minimax", "minimax-cn": "minimax-cn",
+    "anthropic": "anthropic", "openai": "openai", "openai-api": "openai", "azure-foundry": "azure-foundry",
+    "minimax": "minimax", "minimax-cn": "minimax-cn",
 }
 # AI Studio and Vertex host the same Gemini models (the Vertex "google/" vendor
 # prefix is stripped with the rest of the path).
@@ -515,9 +553,23 @@ def _normalize_anthropic_model_name(model: str) -> str:
     return re.sub(r"(\d+)\.(\d+)", r"\1-\2", _strip_prefix(model.lower().strip(), ("anthropic/",)))
 
 
-# Anthropic dot-notation (opus-4.7) and Bedrock region-prefixed ids need
-# normalizing before a second lookup.
-_MODEL_NORMALIZERS = {"anthropic": _normalize_anthropic_model_name, "bedrock": _normalize_bedrock_model_name}
+def _normalize_azure_foundry_model_name(model: str) -> str:
+    """Map only the known GPT-5.6 ``-internal`` deployment names."""
+    name = model.lower().strip()
+    aliases = {
+        f"{canonical}-internal": canonical
+        for canonical in ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
+    }
+    return aliases.get(name, name)
+
+
+# Provider-specific deployment/profile spellings need normalizing before a
+# second lookup. Exact snapshot IDs are always attempted first.
+_MODEL_NORMALIZERS = {
+    "anthropic": _normalize_anthropic_model_name,
+    "azure-foundry": _normalize_azure_foundry_model_name,
+    "bedrock": _normalize_bedrock_model_name,
+}
 
 
 def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]:

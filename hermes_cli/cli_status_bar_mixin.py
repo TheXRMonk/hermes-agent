@@ -285,6 +285,19 @@ class CLIStatusBarMixin:
             "goal_turns_used": 0,
             "goal_max_turns": 0}
 
+        cost_state = agent or getattr(self, "_restored_session_cost", None)
+        # Display the existing accounting result; never reprice tokens during repaint.
+        from cli import CLI_CONFIG
+        display = CLI_CONFIG.get("display") if isinstance(CLI_CONFIG, dict) else None
+        if cost_state is not None and isinstance(display, dict) and display.get("show_cost", False):
+            amount = _finite(getattr(cost_state, "session_estimated_cost_usd", None))
+            status = getattr(cost_state, "session_cost_status", "unknown")
+            if status in ("estimated", "included") and amount is not None and amount >= 0:
+                snapshot["cost_label"] = (
+                    "cost included" if status == "included" and amount == 0 else f"~${amount:.4f}")
+            else:
+                snapshot["cost_label"] = "cost unknown"
+
         try:
             from hermes_cli.focus_view import focus_statusbar_segment
 
@@ -1096,6 +1109,9 @@ class CLIStatusBarMixin:
                 segs.append([(_SB, " ☤ "), (_STRONG, model_short)])
             else:
                 segs.append([("", f"☤ {model_short}")])
+        cost_label = snapshot.get("cost_label")
+        if cost_label:
+            add("cost", _DIM, cost_label)
         narrow, wide = width < 52, width >= 76
         if narrow:
             # Narrow bars put duration ahead of the goal segment; the other tiers reverse it.

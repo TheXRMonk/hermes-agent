@@ -68,8 +68,11 @@ class TestApprovalTimeoutOverflowClamp:
 
         with _with_configured_timeout(10**18):
             ceiling = human_wait_ceiling()
-        # The margin must not push the clamped timeout back past the safe cap.
-        assert int(MAX_SAFE_TIMEOUT_S) <= ceiling <= MAX_SAFE_TIMEOUT_S
+        # The approval timeout reserves headroom for this margin; the final
+        # wait is bounded by the native primitive, not the pre-margin cap.
+        from approval.human_wait import HUMAN_WAIT_MARGIN_S
+        assert ceiling == int(MAX_SAFE_TIMEOUT_S) + HUMAN_WAIT_MARGIN_S
+        assert ceiling <= threading.TIMEOUT_MAX
         lock = threading.Lock()
         assert lock.acquire(timeout=ceiling)
         lock.release()
@@ -94,3 +97,50 @@ class TestApprovalTimeoutOverflowClamp:
             bound = _authorization_gate_lock_timeout()
         assert bound > _AUTHORIZATION_GATE_LOCK_TIMEOUT_S
         assert bound == 3600 + 60.0  # approvals.timeout + HUMAN_WAIT_MARGIN_S
+
+    def test_import_failure_keeps_approval_timeout_fail_closed(self, monkeypatch):
+        import builtins
+        from approval.context import _get_approval_timeout
+
+        real_import = builtins.__import__
+
+        def blocked(name, *args, **kwargs):
+            if name == "agent.deadline" or name.startswith("agent.deadline."):
+                raise ImportError("simulated packaging failure")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", blocked)
+        with _with_configured_timeout(10**18):
+            assert _get_approval_timeout() == 300
+
+    def test_runtime_wait_boundaries_cover_consumers(self):
+        from agent.deadline import (
+            _LOOP_BLOCKED_DUMP_GRACE_S,
+            _PLATFORM_WAIT_HEADROOM_S,
+            clamp_timeout,
+        )
+        from approval.human_wait import HUMAN_WAIT_MARGIN_S, human_wait_ceiling
+        from approval.clarify_gateway import resolve_clarify_timeout
+
+        field_value = 315_360_000
+        assert MAX_SAFE_TIMEOUT_S <= threading.TIMEOUT_MAX - _PLATFORM_WAIT_HEADROOM_S
+        assert MAX_SAFE_TIMEOUT_S + HUMAN_WAIT_MARGIN_S <= threading.TIMEOUT_MAX
+        assert MAX_SAFE_TIMEOUT_S + _LOOP_BLOCKED_DUMP_GRACE_S <= threading.TIMEOUT_MAX
+        assert clamp_timeout(field_value) == MAX_SAFE_TIMEOUT_S
+        assert resolve_clarify_timeout({"agent": {"clarify_timeout": field_value}}) == int(MAX_SAFE_TIMEOUT_S)
+        assert resolve_clarify_timeout({"agent": {"clarify_timeout": float("inf")}}) == 90
+        assert resolve_clarify_timeout({"agent": {"clarify_timeout": 0}}) == 0
+
+        with _with_configured_timeout(field_value):
+            ceiling = human_wait_ceiling()
+        assert ceiling == MAX_SAFE_TIMEOUT_S + HUMAN_WAIT_MARGIN_S
+
+        # Exercise the native wait conversion without actually waiting: an uncontended lock
+        # and an already-finished thread return immediately while still validating the bound.
+        lock = threading.Lock()
+        assert lock.acquire(timeout=ceiling)
+        lock.release()
+        finished = threading.Thread(target=lambda: None)
+        finished.start()
+        finished.join(timeout=MAX_SAFE_TIMEOUT_S + _LOOP_BLOCKED_DUMP_GRACE_S)
+        assert not finished.is_alive()

@@ -577,6 +577,66 @@ class CLIAgentSetupMixin:
         self._restore_session_yolo(session_meta, quiet=quiet)
         self._restore_session_model(session_meta, quiet=quiet)
 
+    def _restore_session_cost(self) -> None:
+        """Seed the CLI accumulator, without writing historical usage back as deltas."""
+        if not self._session_db:
+            return
+        from cli import logger
+        try:
+            import json
+            db = self._session_db
+            store = getattr(db, "persistence", None)
+            lineage = (store.lineage.lineage(self.session_id) if store is not None
+                       else (self.session_id,))
+            rows_by_id = {sid: db.get_session(sid) for sid in lineage}
+            if store is not None:
+                # This repository walk validates delegate ancestry and includes each
+                # delegate's compression chain, without pulling in fork descendants.
+                delegate_ids = {str(child) for parent in lineage
+                                for child in store.lineage.delegate_descendant_ids(parent)}
+                candidates = {sid: db.get_session(sid) for sid in delegate_ids - rows_by_id.keys()}
+                # Older forks can inherit a delegation marker. Do not bill the
+                # fork or anything descended from it to the original session.
+                for sid, row in candidates.items():
+                    cursor, seen = sid, set()
+                    while cursor in candidates and cursor not in seen:
+                        seen.add(cursor)
+                        ancestor = candidates[cursor] or {}
+                        config = ancestor.get("model_config") or {}
+                        if isinstance(config, str):
+                            config = json.loads(config)
+                        if config.get("_branched_from"):
+                            break
+                        cursor = ancestor.get("parent_session_id")
+                    else:
+                        if cursor not in seen:
+                            rows_by_id[sid] = row
+            rows = list(rows_by_id.values())
+            # Empty compression continuations have no pricing provenance yet.
+            usage_fields = ("input_tokens", "output_tokens", "cache_read_tokens",
+                            "cache_write_tokens", "reasoning_tokens", "api_call_count")
+            rows = [row for row in rows if row and (
+                row.get("estimated_cost_usd") is not None or
+                any(row.get(key) for key in usage_fields))]
+            from types import SimpleNamespace
+            baseline = SimpleNamespace(session_estimated_cost_usd=0.0,
+                                       session_cost_status="unknown", session_cost_source="none")
+            if rows:
+                baseline.session_estimated_cost_usd = sum(
+                    float(row.get("estimated_cost_usd") or 0) for row in rows)
+                statuses = {row.get("cost_status") or "unknown" for row in rows}
+                sources = {row.get("cost_source") or "none" for row in rows}
+                baseline.session_cost_status = (
+                    "unknown" if statuses - {"estimated", "included"} else
+                    "estimated" if "estimated" in statuses else "included")
+                baseline.session_cost_source = sources.pop() if len(sources) == 1 else "mixed"
+            self._restored_session_cost = baseline
+            if self.agent is not None:
+                for name, value in vars(baseline).items():
+                    setattr(self.agent, name, value)
+        except Exception as exc:
+            logger.warning("Could not restore session cost for %s: %s", self.session_id, exc)
+
     def _reopen_session(self) -> None:
         """Clear ended_at so the resumed session is active again (best effort)."""
         try:
@@ -780,6 +840,7 @@ class CLIAgentSetupMixin:
             except Exception:
                 pass
             self._active_agent_route_signature = _route_signature(effective_model, runtime)
+            self._restore_session_cost()
             if getattr(self.agent, "reasoning_pushed", False):
                 # The session holds the pick now; later rebuilds (/fast, /personality, a route change)
                 # must not re-commit it (a resume, a prepare+commit, a receipt, an agent eviction each).
@@ -862,6 +923,7 @@ class CLIAgentSetupMixin:
             self._resume_history_error = resume_limit_error
             self._console_print(f"[bold red]{_escape(t('cli.resume.cannot_resume_prefix'))}[/] {resume_limit_error}")
             return False
+        self._restore_session_cost()
         restored, display_history = self._session_db.get_resume_conversations(self._resume_read_id)
         accent_color = _accent_hex()
         if not restored:

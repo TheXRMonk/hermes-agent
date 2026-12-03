@@ -367,13 +367,15 @@ def _get_approval_timeout() -> int:
     keeps every consumer platform-safe at once."""
     try:
         raw = int(_get_approval_config().get("timeout", 300))
-    except (ValueError, TypeError):
+    except (OverflowError, ValueError, TypeError):
         return 300
     try:
         from agent.deadline import MAX_SAFE_TIMEOUT_S
         safe_cap = int(MAX_SAFE_TIMEOUT_S)
     except Exception:
-        safe_cap = 300  # dependency failure must keep the safe default
+        # Fail closed if the shared deadline module cannot be imported; the raw value could
+        # otherwise exceed the active runtime's Lock.acquire / Thread.join limit.
+        safe_cap = 300
     if raw > safe_cap:
         logger.warning("approvals.timeout=%s exceeds the platform-safe maximum; clamping to %ss", raw, safe_cap)
     return min(raw, safe_cap)

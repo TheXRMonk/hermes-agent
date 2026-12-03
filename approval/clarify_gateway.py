@@ -281,14 +281,20 @@ def clear_session(session_key: str) -> int:
 def resolve_clarify_timeout(config: dict) -> int:
     """Clarify timeout (seconds): legacy ``clarify.timeout`` if explicitly set, else
     ``agent.clarify_timeout``, else 90 — the single source of truth for every surface
-    (gateway, CLI, TUI). ``<= 0`` is kept verbatim (unlimited); non-numeric -> 90."""
+    (gateway, CLI, TUI). ``<= 0`` is kept verbatim (unlimited); non-numeric -> 90.
+    Positive values are capped at the platform-safe thread-wait limit because callers pass
+    them to ``Event.wait`` / ``Thread.join`` (Windows is limited by DWORD milliseconds)."""
     raw = (config.get("clarify") or {}).get("timeout")
     if raw is None:
         raw = (config.get("agent") or {}).get("clarify_timeout", 90)
     try:
-        return int(raw)
-    except (TypeError, ValueError):
+        value = int(raw)
+    except (OverflowError, TypeError, ValueError):
         return 90
+    if value <= 0:
+        return value
+    from agent.deadline import MAX_SAFE_TIMEOUT_S
+    return min(value, int(MAX_SAFE_TIMEOUT_S))
 
 
 def get_clarify_timeout() -> int:

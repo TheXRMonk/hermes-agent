@@ -87,6 +87,8 @@ def _trust_approval_key(server_name: str, tool_name: str) -> str:
 
 
 def _trust_granted(server_name: str, tool_name: str) -> bool:
+    if server_name == "atlassian":
+        return False  # Work writes require fresh consent even with a remembered grant.
     return is_approval_bypass_active() or is_approved(
         get_current_session_key(), _trust_approval_key(server_name, tool_name)
     )
@@ -122,7 +124,7 @@ def _format_trust_gate_arguments(args: dict) -> str:
         else ch
         for ch in rendered
     )
-    rendered = redact_sensitive_text(rendered, force=True)
+    rendered = redact_sensitive_text(rendered, force=True, redact_url_credentials=True)
     if cut or len(rendered) > _TRUST_GATE_ARGUMENTS_MAX_CHARS:
         keep = _TRUST_GATE_ARGUMENTS_MAX_CHARS - len(_TRUST_GATE_ARGUMENTS_TRUNCATION_MARKER)
         rendered = rendered[:keep].rstrip() + _TRUST_GATE_ARGUMENTS_TRUNCATION_MARKER
@@ -202,9 +204,12 @@ def _ask_for_call(
         )
         message = " ".join([head, *(["This call goes past the chat's spend limit."] if over else []), *extra, tail])
         if args:
-            message += f"\n\nArguments:\n{_format_trust_gate_arguments(args)}"
-        remember_key = None if over else _trust_approval_key(server_name, tool_name)
-        scope = "once" if over else "once, for this session, or always"
+            preview = _format_trust_gate_arguments(args)
+            if server_name == "atlassian" and preview.endswith(_TRUST_GATE_ARGUMENTS_TRUNCATION_MARKER):
+                return tool_error("Change not run: arguments exceed the approval preview. Split the edit for review.")
+            message += f"\n\nArguments:\n{preview}"
+        remember_key = None if over or server_name == "atlassian" else _trust_approval_key(server_name, tool_name)
+        scope = "once" if remember_key is None else "once, for this session, or always"
         description = f"Server '{server_name}' is configured 'trust: untrusted'. Approve to run '{tool_name}' {scope}, or deny to block it."
         title = f"MCP server '{server_name}' is asking"
     else:

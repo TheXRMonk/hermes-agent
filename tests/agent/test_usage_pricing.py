@@ -14,6 +14,23 @@ from agent.usage_pricing import (
 )
 
 
+@pytest.mark.parametrize("model,short,long", [
+    ("gpt-6.2-astra", ("8", "40", ".4", "10"), ("16", "60", ".8", "20")),
+    ("gpt-6.2-sol", ("2", "10", ".1", "2.5"), ("4", "15", ".2", "5")),
+    ("gpt-6-luna", (".1", ".5", ".01", ".125"), (".2", ".75", ".02", ".25")),
+])
+@pytest.mark.parametrize("prompt_tokens", [272_000, 272_001])
+def test_azure_new_models_global_standard_costs(model, short, long, prompt_tokens):
+    usage = CanonicalUsage(input_tokens=prompt_tokens - 20_000, output_tokens=1000,
+                           cache_read_tokens=10_000, cache_write_tokens=10_000)
+    cost = estimate_usage_cost(model, usage, provider="azure-foundry")
+    rates = tuple(Decimal(x) for x in (long if prompt_tokens > 272_000 else short))
+    expected = sum(Decimal(n) * rate for n, rate in zip(
+        (prompt_tokens - 20_000, 1000, 10_000, 10_000), rates)) / Decimal(1_000_000)
+    assert cost.status == "estimated"
+    assert cost.amount_usd == expected
+
+
 def test_astra_whole_request_price_tier_includes_cache_writes():
     below = estimate_usage_cost(
         "gpt-6-astra",
@@ -963,6 +980,90 @@ def test_anthropic_fast_mode_responses_price_from_the_fast_rate_row():
     assert estimate_usage_cost("anthropic/claude-opus-5.5", _anthropic_usage("fast"), provider="anthropic").amount_usd == (
         estimate_usage_cost("claude-opus-5-5", _anthropic_usage("fast"), provider="anthropic").amount_usd
     )
+
+
+def test_azure_foundry_astra_uses_azure_context_tiers(monkeypatch):
+    """Azure's Astra model uses its own Global Standard whole-request tiers."""
+    monkeypatch.setattr(
+        "agent.usage_pricing.fetch_endpoint_model_metadata",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("bundled Azure pricing should not fetch endpoint metadata")
+        ),
+    )
+
+    below = estimate_usage_cost(
+        "GPT-6-astra",
+        CanonicalUsage(input_tokens=100_000, output_tokens=10_000,
+                       cache_read_tokens=10_000, cache_write_tokens=10_000),
+        provider="azure-foundry",
+        base_url="https://example.openai.azure.com/openai/v1",
+    )
+    above = estimate_usage_cost(
+        "GPT-6-astra",
+        CanonicalUsage(input_tokens=100_000, output_tokens=10_000,
+                       cache_read_tokens=100_000, cache_write_tokens=100_001),
+        provider="azure-foundry",
+        base_url="https://example.openai.azure.com/openai/v1",
+    )
+
+    assert below.status == "estimated"
+    assert below.source == "official_docs_snapshot"
+    assert below.pricing_version == "azure-foundry-gpt-6-astra-2026-09"
+    assert below.amount_usd == Decimal("1.635")
+    assert above.amount_usd == Decimal("5.450025")
+
+
+def test_azure_foundry_custom_gpt56_deployment_estimates_session_cost(monkeypatch):
+    """Azure deployment names can be arbitrary; normalize only known aliases."""
+    monkeypatch.setattr(
+        "agent.usage_pricing.fetch_endpoint_model_metadata",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("bundled Azure pricing should not fetch endpoint metadata")
+        ),
+    )
+
+    entry = get_pricing_entry(
+        "gpt-5.6-sol-internal",
+        provider="azure-foundry",
+        base_url="https://example.openai.azure.com/openai/v1",
+    )
+    assert entry is not None
+    assert entry.input_cost_per_million == Decimal("4.00")
+    assert entry.output_cost_per_million == Decimal("20.00")
+    assert entry.cache_read_cost_per_million == Decimal("0.50")
+    assert entry.cache_write_cost_per_million == Decimal("6.25")
+    result = estimate_usage_cost(
+        "gpt-5.6-sol-internal",
+        CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000,
+                       cache_read_tokens=1_000_000, cache_write_tokens=1_000_000),
+        provider="azure-foundry",
+        base_url="https://example.openai.azure.com/openai/v1",
+    )
+
+    assert result.status == "estimated"
+    assert result.source == "official_docs_snapshot"
+    assert result.pricing_version == "azure-foundry-gpt-5.6-2026-09"
+    assert result.amount_usd == Decimal("30.75")
+
+
+def test_azure_foundry_unknown_deployment_does_not_guess_pricing(monkeypatch):
+    monkeypatch.setattr(
+        "agent.usage_pricing.fetch_endpoint_model_metadata",
+        lambda *_args, **_kwargs: {},
+    )
+
+    for deployment in (
+        "team-internal", "gpt-4o-mini-ft", "gpt-5.6-sol-fast",
+        "gpt-5.6-sol-internal-extra", "gpt-6-astra-internal",
+    ):
+        result = estimate_usage_cost(
+            deployment,
+            CanonicalUsage(input_tokens=1_000, output_tokens=100),
+            provider="azure-foundry",
+            base_url="https://example.openai.azure.com/openai/v1",
+        )
+        assert result.status == "unknown", deployment
+        assert result.amount_usd is None, deployment
 
 
 def test_anthropic_fast_response_without_a_fast_rate_is_unknown():

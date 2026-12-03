@@ -58,10 +58,15 @@ _T = TypeVar("_T")
 # is the semantic "unbounded" on platforms that can express it; Windows
 # takes the DWORD-ms cap, which is still semantically "unbounded" for
 # every wait in this codebase.
+# Leave room for downstream wait margins (approval +60s; blocked-loop watchdog +5s).
+# Keep the existing Windows DWORD policy cap, but also respect the active Python
+# runtime's actual thread-wait ceiling in case it is narrower.
+_PLATFORM_WAIT_HEADROOM_S = 300.0
 _WINDOWS_MAX_WAIT_S = (0xFFFFFFFF - 1000) / 1000.0  # DWORD ms, minus a 1s rounding guard
-MAX_SAFE_TIMEOUT_S = (
-    _WINDOWS_MAX_WAIT_S if sys.platform == "win32" else 31_536_000.0
-)  # 365 days off-Windows
+MAX_SAFE_TIMEOUT_S = min(
+    _WINDOWS_MAX_WAIT_S if sys.platform == "win32" else 31_536_000.0,
+    threading.TIMEOUT_MAX - _PLATFORM_WAIT_HEADROOM_S,
+)
 
 # Grace after a deadline fires before concluding the loop thread is blocked and dumping stacks.
 _LOOP_BLOCKED_DUMP_GRACE_S = 5.0
@@ -290,7 +295,8 @@ async def run_bounded_async(
 
     timers = [threading.Timer(timeout_s, lambda: loop.call_soon_threadsafe(_mark_expired))]
     if dump_on_blocked_loop:
-        timers.append(threading.Timer(timeout_s + _LOOP_BLOCKED_DUMP_GRACE_S, _watchdog_check))
+        timers.append(threading.Timer(
+            min(timeout_s + _LOOP_BLOCKED_DUMP_GRACE_S, threading.TIMEOUT_MAX), _watchdog_check))
     for t in timers:
         t.daemon = True
         t.start()
