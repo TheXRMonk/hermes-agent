@@ -70,16 +70,9 @@ def test_untrusted_read_only_refusal_omits_write_capable_and_keeps_no_replay(her
 
         token = set_current_session_key("mcp-readonly-trust-test")
         try:
-            denied = _call("mcp__untrusted_srv__read_item", {"item_id": "blocked"})
-            assert "error" in denied
-            assert "NOT run" in denied["error"]
-            assert "write-capable" not in denied["error"].lower(), denied
-            assert srv.faults.call_counts.get("read_item", 0) == 0
-            assert classify_retry_safety("untrusted_srv", "read_item") == RetrySafety.UNSAFE_NO_REPLAY
-
-            approve_session("mcp-readonly-trust-test", _trust_approval_key("untrusted_srv", "read_item"))
-            approved = _call("mcp__untrusted_srv__read_item", {"item_id": "ok"})
-            assert json.loads(approved["result"])["item_id"] == "ok"
+            # Work patch: readOnlyHint=True skips consent on an untrusted server; retry stays no-replay.
+            allowed = _call("mcp__untrusted_srv__read_item", {"item_id": "ok"})
+            assert json.loads(allowed["result"])["item_id"] == "ok"
             assert srv.faults.call_counts.get("read_item") == 1
             assert classify_retry_safety("untrusted_srv", "read_item") == RetrySafety.UNSAFE_NO_REPLAY
 

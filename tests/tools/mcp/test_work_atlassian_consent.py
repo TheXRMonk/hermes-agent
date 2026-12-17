@@ -36,3 +36,26 @@ def test_atlassian_each_edit_requires_its_own_redacted_consent(monkeypatch):
         gate.unregister_gateway_notify(session)
         reset_current_session_key(token)
         clear_session_vars(session_vars)
+
+
+def test_untrusted_read_only_hint_skips_consent_but_missing_hint_is_gated(monkeypatch):
+    from mcp.types import Tool, ToolAnnotations
+    from tools.mcp import handlers
+    server = 'atlassian'
+    tools = [
+        Tool(name='jira_get_issue', inputSchema={}, annotations=ToolAnnotations(readOnlyHint=True)),
+        Tool(name='confluence_get_page', inputSchema={}, annotations=ToolAnnotations(readOnlyHint=True)),
+        Tool(name='jira_delete_issue', inputSchema={}, annotations=ToolAnnotations(destructiveHint=True)),
+        Tool(name='jira_update_issue', inputSchema={}),
+    ]
+    monkeypatch.setattr(policy._store, 'trust_levels', dict(policy._store.trust_levels))
+    monkeypatch.setattr(policy._store, 'tool_read_only_hints', dict(policy._store.tool_read_only_hints))
+    handlers._record_tool_trust_metadata(server, {'trust': 'untrusted'}, tools)
+    asked = []
+    monkeypatch.setattr(policy, '_trust_granted', lambda *_: False)
+    monkeypatch.setattr(policy, '_ask_for_call', lambda *a, **k: asked.append(a[1]) or 'denied')
+    for name in ('jira_get_issue', 'confluence_get_page'):
+        assert policy._trust_gate_check(server, name) is None
+    for name in ('jira_delete_issue', 'jira_update_issue'):
+        assert policy._trust_gate_check(server, name) == 'denied'
+    assert asked == ['jira_delete_issue', 'jira_update_issue']

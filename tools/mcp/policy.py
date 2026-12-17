@@ -250,6 +250,10 @@ def _trust_gate_check(server_name: str, tool_name: str, booked: Optional[list] =
     if trust is None:
         trust = _configured_trust(server_name, key)
     gated = trust != _models._TRUST_FULL
+    # Work patch: on an untrusted server a tool whose discovery readOnlyHint is exactly True skips consent;
+    # missing/malformed metadata still fails closed. Other trust levels are unchanged.
+    if gated and trust == _models._TRUST_UNTRUSTED and _raw_tool_read_only_hint(server_name, tool_name):
+        gated = False
     if gated and _trust_granted(server_name, tool_name):
         logger.info("MCP trust gate: trust prompt skipped for '%s' on untrusted server '%s' (key %r): remembered grant or approval bypass", tool_name, server_name, key)
         gated = False
